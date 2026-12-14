@@ -3,45 +3,66 @@ rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
 
+    // The browser only talks to Firestore directly for user profiles and the
+    // message badge. Everything else (jobs, payments, reviews, disputes) goes
+    // through the Express API, which uses the Admin SDK and bypasses these rules.
+    // Anything not matched below is denied by default.
+
     // ── users ────────────────────────────────────────────────────────────────
-    // Any logged-in user can read a worker's profile (needed for search page).
-    // Users can only write their own profile.
+    // Any logged-in user can read profiles (needed for worker search).
+    // Users can create and edit their own profile, but never their role,
+    // verification status or rating fields: those are set by the server only.
     match /users/{userId} {
       allow read: if request.auth != null;
-      allow write: if request.auth != null && request.auth.uid == userId;
+
+      allow create: if request.auth != null
+        && request.auth.uid == userId
+        && request.resource.data.role in ['client', 'worker']
+        && !('ninVerified' in request.resource.data)
+        && request.resource.data.get('avgRating', 0) == 0
+        && request.resource.data.get('totalJobs', 0) == 0
+        && request.resource.data.get('reviewCount', 0) == 0;
+
+      allow update: if request.auth != null
+        && request.auth.uid == userId
+        && !request.resource.data.diff(resource.data).affectedKeys()
+             .hasAny(['role', 'ninVerified', 'avgRating', 'totalJobs', 'reviewCount']);
+
+      allow delete: if false;
     }
 
     // ── jobs ─────────────────────────────────────────────────────────────────
-    // Client creates a job. Both the client and the assigned worker can read it.
-    // Only the client or worker involved can update it.
+    // Server-only. Job documents hold the escrow PIN and payout fields, so the
+    // browser must never read or write them directly; the API returns only
+    // what each party should see.
     match /jobs/{jobId} {
-      allow read: if request.auth != null &&
-        (resource.data.clientId == request.auth.uid ||
-         resource.data.workerId == request.auth.uid);
+      allow read, write: if false;
+    }
 
-      allow create: if request.auth != null &&
-        request.resource.data.clientId == request.auth.uid;
-
-      allow update: if request.auth != null &&
-        (resource.data.clientId == request.auth.uid ||
-         resource.data.workerId == request.auth.uid);
+    // ── conversations ────────────────────────────────────────────────────────
+    // Read-only for the two participants (used for the unread-message badge).
+    // Messages are sent through the API.
+    match /conversations/{conversationId} {
+      allow read: if request.auth != null
+        && (resource.data.customerId == request.auth.uid
+            || resource.data.workerId == request.auth.uid);
+      allow write: if false;
     }
 
     // ── reviews ──────────────────────────────────────────────────────────────
-    // Anyone logged in can read reviews (shown on worker profile).
-    // Only a client can create a review, and only for themselves.
+    // Anyone logged in can read reviews. Reviews are created by the server
+    // after a completed job, so clients cannot post fake ones.
     match /reviews/{reviewId} {
       allow read: if request.auth != null;
-      allow create: if request.auth != null &&
-        request.resource.data.clientId == request.auth.uid;
+      allow write: if false;
     }
 
     // ── payments ─────────────────────────────────────────────────────────────
-    // Written by the server (Firebase Admin SDK) — clients can only read their own.
+    // Written by the server (Admin SDK). Users can only read their own.
     match /payments/{txRef} {
-      allow read: if request.auth != null &&
-        resource.data.uid == request.auth.uid;
-      allow write: if false; // server-only via Admin SDK
+      allow read: if request.auth != null
+        && resource.data.uid == request.auth.uid;
+      allow write: if false;
     }
   }
 }
